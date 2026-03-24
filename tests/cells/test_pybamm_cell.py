@@ -1,6 +1,11 @@
 import unittest
 
+import numpy as np
 import pybamm
+
+from pathsim import Connection, Simulation
+from pathsim.blocks import Constant
+from pathsim.solvers import SSPRK22, ESDIRK43
 
 from pathsim_batt.cells import (
     Cell,
@@ -9,7 +14,37 @@ from pathsim_batt.cells import (
 )
 
 
+class TestConstruction(unittest.TestCase):
+    """Test model building and state vector extraction."""
+
+    def test_electrical_builds(self):
+        cell = CellElectrical()
+        self.assertGreater(cell._len_rhs, 0)
+        self.assertEqual(len(cell.initial_value), cell._len_rhs)
+
+    def test_electrothermal_builds(self):
+        cell = CellElectrothermal()
+        self.assertGreater(cell._len_rhs, 0)
+        self.assertEqual(len(cell.initial_value), cell._len_rhs)
+
+    def test_custom_soc(self):
+        cell = CellElectrical(initial_soc=0.5)
+        self.assertAlmostEqual(cell._initial_soc, 0.5)
+
+    def test_custom_parameters(self):
+        pv = pybamm.ParameterValues("Chen2020")
+        cell = CellElectrical(parameter_values=pv)
+        self.assertIsInstance(
+            cell._parameter_values["Current function [A]"],
+            pybamm.InputParameter,
+        )
+
+    def test_alias(self):
+        self.assertIs(Cell, CellElectrothermal)
+
+
 class TestPorts(unittest.TestCase):
+
     def test_electrical_input_labels(self):
         self.assertEqual(CellElectrical.input_port_labels["I"], 0)
         self.assertEqual(CellElectrical.input_port_labels["T_cell"], 1)
@@ -29,118 +64,102 @@ class TestPorts(unittest.TestCase):
         self.assertEqual(CellElectrothermal.output_port_labels["Q_heat"], 2)
         self.assertEqual(CellElectrothermal.output_port_labels["SOC"], 3)
 
-    def test_alias(self):
-        self.assertIs(Cell, CellElectrothermal)
 
-    def test_is_dynamic(self):
-        self.assertTrue(hasattr(CellElectrical, "initial_value"))
-        self.assertTrue(hasattr(CellElectrothermal, "initial_value"))
+class TestProtocol(unittest.TestCase):
+    """Test that the block follows PathSim's dynamic block protocol."""
 
     def test_len_zero(self):
-        self.assertEqual(len(CellElectrical()), 0)
-        self.assertEqual(len(CellElectrothermal()), 0)
+        cell = CellElectrical()
+        cell.set_solver(SSPRK22, parent=None)
+        self.assertEqual(len(cell), 0)
 
-    def test_current_always_input(self):
-        pv = pybamm.ParameterValues("Chen2020")
-        for cls in (CellElectrical, CellElectrothermal):
-            cell = cls(parameter_values=pv)
-            self.assertIsInstance(
-                cell._parameter_values["Current function [A]"],
-                pybamm.InputParameter,
-            )
+    def test_has_engine_after_set_solver(self):
+        cell = CellElectrical()
+        cell.set_solver(SSPRK22, parent=None)
+        self.assertIsNotNone(cell.engine)
 
-    def test_custom_soc(self):
-        self.assertAlmostEqual(CellElectrical(initial_soc=0.5)._initial_soc, 0.5)
-        self.assertAlmostEqual(CellElectrothermal(initial_soc=0.8)._initial_soc, 0.8)
+    def test_engine_state_matches_initial_value(self):
+        cell = CellElectrical()
+        cell.set_solver(SSPRK22, parent=None)
+        np.testing.assert_array_equal(cell.engine.state, cell.initial_value)
 
-    def test_reset_clears_state(self):
-        for cls in (CellElectrical, CellElectrothermal):
-            cell = cls()
-            cell._initialized = True
-            cell._sim = object()
-            cell.reset()
-            self.assertFalse(cell._initialized)
-            self.assertIsNone(cell._sim)
+    def test_reset_restores_algebraic_state(self):
+        cell = CellElectrical()
+        cell.set_solver(SSPRK22, parent=None)
+        z_orig = cell._z.copy()
+        cell._z[:] = 999.0
+        cell.reset()
+        np.testing.assert_array_equal(cell._z, z_orig)
 
 
-def _advance(cell, dt: float) -> None:
-    """Simulate one PathSim timestep: buffer → step → update."""
-    cell.buffer(dt)
-    cell.step(0.0, dt)
-    cell.update(dt)
+class TestElectricalSimulation(unittest.TestCase):
+    """Integration tests: run CellElectrical inside a PathSim simulation."""
 
+    def _run(self, cell, t_end, dt=1.0, Solver=ESDIRK43):
+        I_src = Constant(1.0)
+        T_src = Constant(298.15)
+        sim = Simulation(
+            blocks=[I_src, T_src, cell],
+            connections=[
+                Connection(I_src, cell["I"]),
+                Connection(T_src, cell["T_cell"]),
+            ],
+            dt=dt,
+            Solver=Solver,
+        )
+        sim.run(t_end)
+        return cell
 
-class TestElectrical(unittest.TestCase):
-    """Integration tests for CellElectrical — runs PyBaMM."""
-
-    def setUp(self):
-        self.cell = CellElectrical(initial_soc=1.0)
-        self.cell.inputs[0] = 1.0  # I
-        self.cell.inputs[1] = 298.15  # T_cell
-
-    def test_lazy_init_on_first_step(self):
-        self.assertFalse(self.cell._initialized)
-        _advance(self.cell, 1.0)
-        self.assertTrue(self.cell._initialized)
-        self.assertIsNotNone(self.cell._sim)
-
-    def test_outputs_in_range(self):
-        _advance(self.cell, 1.0)
-        self.assertGreater(self.cell.outputs[0], 3.0)  # V
-        self.assertLess(self.cell.outputs[0], 4.3)
-        self.assertGreaterEqual(self.cell.outputs[1], 0.0)  # Q_heat
-        self.assertGreater(self.cell.outputs[2], 0.0)  # SOC
-        self.assertLessEqual(self.cell.outputs[2], 1.0)
-
-    def test_step_returns_success(self):
-        self.cell.set_solver(None, parent=None)
-        self.cell.buffer(1.0)
-        success, error, scale = self.cell.step(0.0, 1.0)
-        self.assertTrue(success)
+    def test_voltage_in_range(self):
+        cell = self._run(CellElectrical(initial_soc=1.0), t_end=10.0)
+        V = cell.outputs[0]
+        self.assertGreater(V, 3.0)
+        self.assertLess(V, 4.3)
 
     def test_soc_decreases_on_discharge(self):
-        _advance(self.cell, 1.0)
-        soc_0 = self.cell.outputs[2]
-        for _ in range(5):
-            _advance(self.cell, 60.0)
-        self.assertLess(self.cell.outputs[2], soc_0)
+        cell = self._run(CellElectrical(initial_soc=1.0), t_end=60.0)
+        self.assertLess(cell.outputs[2], 1.0)
+        self.assertGreater(cell.outputs[2], 0.0)
+
+    def test_heat_nonnegative(self):
+        cell = self._run(CellElectrical(initial_soc=1.0), t_end=10.0)
+        self.assertGreaterEqual(cell.outputs[1], 0.0)
 
 
-class TestElectrothermal(unittest.TestCase):
-    """Integration tests for CellElectrothermal — runs PyBaMM."""
+class TestElectrothermalSimulation(unittest.TestCase):
+    """Integration tests: run CellElectrothermal inside a PathSim simulation."""
 
-    def setUp(self):
-        self.cell = CellElectrothermal(initial_soc=1.0)
-        self.cell.inputs[0] = 1.0  # I
-        self.cell.inputs[1] = 298.15  # T_amb
+    def _run(self, cell, t_end, dt=1.0, Solver=ESDIRK43):
+        I_src = Constant(1.0)
+        T_src = Constant(298.15)
+        sim = Simulation(
+            blocks=[I_src, T_src, cell],
+            connections=[
+                Connection(I_src, cell["I"]),
+                Connection(T_src, cell["T_amb"]),
+            ],
+            dt=dt,
+            Solver=Solver,
+        )
+        sim.run(t_end)
+        return cell
 
-    def test_lazy_init_on_first_step(self):
-        self.assertFalse(self.cell._initialized)
-        _advance(self.cell, 1.0)
-        self.assertTrue(self.cell._initialized)
+    def test_voltage_in_range(self):
+        cell = self._run(CellElectrothermal(initial_soc=1.0), t_end=10.0)
+        V = cell.outputs[0]
+        self.assertGreater(V, 3.0)
+        self.assertLess(V, 4.3)
 
-    def test_outputs_in_range(self):
-        _advance(self.cell, 1.0)
-        self.assertGreater(self.cell.outputs[0], 3.0)  # V
-        self.assertLess(self.cell.outputs[0], 4.3)
-        self.assertGreater(self.cell.outputs[1], 250.0)  # T
-        self.assertLess(self.cell.outputs[1], 400.0)
-        self.assertGreaterEqual(self.cell.outputs[2], 0.0)  # Q_heat
-        self.assertGreater(self.cell.outputs[3], 0.0)  # SOC
-        self.assertLessEqual(self.cell.outputs[3], 1.0)
-
-    def test_step_returns_success(self):
-        self.cell.set_solver(None, parent=None)
-        self.cell.buffer(1.0)
-        success, error, scale = self.cell.step(0.0, 1.0)
-        self.assertTrue(success)
+    def test_temperature_increases(self):
+        cell = self._run(CellElectrothermal(initial_soc=1.0), t_end=60.0)
+        T = cell.outputs[1]
+        self.assertGreater(T, 298.15)
+        self.assertLess(T, 400.0)
 
     def test_soc_decreases_on_discharge(self):
-        _advance(self.cell, 1.0)
-        soc_0 = self.cell.outputs[3]
-        for _ in range(5):
-            _advance(self.cell, 60.0)
-        self.assertLess(self.cell.outputs[3], soc_0)
+        cell = self._run(CellElectrothermal(initial_soc=1.0), t_end=60.0)
+        self.assertLess(cell.outputs[3], 1.0)
+        self.assertGreater(cell.outputs[3], 0.0)
 
 
 if __name__ == "__main__":
